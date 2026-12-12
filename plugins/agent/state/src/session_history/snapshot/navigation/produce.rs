@@ -37,7 +37,9 @@ use maka_agent_facts::{
 use serde::de::DeserializeOwned;
 use std::{io, sync::Arc};
 
-struct Budget(Arc<tokio::sync::Semaphore>);
+pub(in crate::session_history) struct Budget(
+    pub(in crate::session_history) Arc<tokio::sync::Semaphore>,
+);
 impl SourceBudget for Budget {
     fn allocate(&self, n: usize) -> pull::Allocate<'_> {
         Box::pin(async move {
@@ -703,7 +705,9 @@ async fn external_returned_document(
                 .map_err(io_error)?;
             text_field(doc, Field::Result, false, value, budget).await
         }
-        ToolResultSource::Returned(_) | ToolResultSource::Provider(_) => {
+        ToolResultSource::Returned(_)
+        | ToolResultSource::Provider(_)
+        | ToolResultSource::OperationReply(_) => {
             Err(invalid("Unexpected canonical external return"))
         }
     }

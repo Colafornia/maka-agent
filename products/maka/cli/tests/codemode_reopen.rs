@@ -1458,6 +1458,68 @@ async fn case(
         }),
         "CodeMode keeps its producer-owned script label after reopening"
     );
+    let (client, through) = (&clients[1], &before["through"]);
+    let collect_history = |view: &'static str| async move {
+        let (mut pos, mut rows) = (json!({"kind": "start"}), Vec::new());
+        for _ in 0..32 {
+            let page = phase(
+                "reopened paginated history",
+                client.query("agent", "history", json!({"sessionId": session, "through": through, "position": pos, "includeThinking": false, "view": view})),
+            ).await?;
+            rows.extend(page["chunks"].as_array().unwrap().iter().cloned());
+            let Some(after) = page.get("after").filter(|v| !v.is_null()) else {
+                return Ok::<_, String>(rows);
+            };
+            pos = json!({"kind": "after", "cursor": after});
+        }
+        Err(format!(
+            "history pagination exceeded 32 pages for view={view}"
+        ))
+    };
+    let mut seen_tool_results = std::collections::BTreeMap::<String, Value>::new();
+    for row in collect_history("text").await? {
+        if row["role"] == "tool_result" {
+            let text = row["text"].as_str().unwrap_or("");
+            assert!(
+                !text.contains("stateDomain") && !text.contains("cleanup"),
+                "envelope leaked: {row}"
+            );
+            if let Some(id) = row["tool"]["toolUseId"].as_str() {
+                let prev = seen_tool_results
+                    .entry(id.to_owned())
+                    .or_insert_with(|| row["position"].clone());
+                assert_eq!(
+                    prev, &row["position"],
+                    "duplicate tool_result position for {id}: {row}"
+                );
+            }
+        }
+    }
+    let mut chat_groups = std::collections::BTreeSet::new();
+    for row in collect_history("chat").await? {
+        if row["work"].is_object() {
+            assert!(
+                chat_groups.insert(row["position"].to_string()),
+                "duplicate WorkGroup: {row}"
+            );
+        }
+    }
+    assert!(!chat_groups.is_empty());
+    let known_display = source(&clients[1], session, &before, known, "result").await?;
+    shell_output(&known_display, &nonce);
+    let live_pos = |row: &Value| json!({"kind": "live", "sequence": row["item"]["sequence"], "fact": row["item"]["recorded"]["id"], "itemIndex": 0});
+    let redirected = phase(
+        "superseded receipt row redirects to canonical child result",
+        clients[1].query("agent", "history", json!({"sessionId": session, "through": before["through"], "position": {"kind": "row", "position": live_pos(known), "field": "body"}, "includeThinking": false, "view": "text"})),
+    ).await?;
+    assert_eq!(redirected["resolvedAnchor"], live_pos(child_result));
+    let prepared_err = source(&clients[1], session, &before, prepared, "result")
+        .await
+        .expect_err("non-result ChildPrepared event must not expose a result field");
+    assert!(
+        prepared_err.contains("agent_history_field_invalid"),
+        "unexpected error: {prepared_err}"
+    );
     let report = {
         let state = model.lock().unwrap();
         assert_eq!(state.step, Step::Done);

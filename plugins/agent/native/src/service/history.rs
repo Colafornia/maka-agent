@@ -478,6 +478,12 @@ async fn tree_window(
                 anchor.position = first.clone();
                 resolved_anchor = Some(first);
             } else if selected.row.visible
+                && let Some(winner) =
+                    source::superseded_tool_result(tree, &selected, &mut cache, stop).await?
+            {
+                anchor.position = winner.clone();
+                resolved_anchor = Some(winner);
+            } else if selected.row.visible
                 && matches!(
                     &selected.item,
                     SourceItem::Canonical(item)
@@ -494,10 +500,24 @@ async fn tree_window(
             } else if !selected.row.visible {
                 reverse = true;
             }
-        } else if matches!(&position, Position::RowEnd { .. } | Position::Event { .. })
-            && !selected.row.visible
-        {
-            reverse = true;
+        } else if matches!(&position, Position::RowEnd { .. } | Position::Event { .. }) {
+            if !selected.row.visible {
+                reverse = true;
+            } else if let Some(winner) =
+                source::superseded_tool_result(tree, &selected, &mut cache, stop).await?
+                && (!matches!(&position, Position::RowEnd { .. })
+                    || source::group_contains_after(
+                        tree,
+                        &selected,
+                        &winner,
+                        include_thinking,
+                        &mut cache,
+                        stop,
+                    )
+                    .await?)
+            {
+                anchor.position = winner;
+            }
         }
         if view == wire::HistoryView::Chat
             && matches!(&position, Position::After { .. })
@@ -1181,6 +1201,23 @@ async fn write_context_entry_body(
     Ok(())
 }
 
+async fn select_context_entry(
+    tree: &maka_agent_state::session_history::source_tree::SourceTree,
+    address: &wire::HistoryRowAddress,
+    cache: &mut source::Cache,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<Option<source::Selected>, String> {
+    let selected = source::selected(tree, address, cache, stop).await?;
+    if !is_context_entry(&selected)
+        || source::superseded_tool_result(tree, &selected, cache, stop)
+            .await?
+            .is_some()
+    {
+        return Ok(None);
+    }
+    Ok(Some(selected))
+}
+
 /// Read-only context for an external executor's exact admitted prefix. The
 /// SessionHistory is the live read capability; `cut` alone grants nothing.
 pub(crate) async fn readable_context_into(
@@ -1211,10 +1248,11 @@ pub(crate) async fn readable_context_into(
             }
             anchor = Some(qualified.address.clone());
             advanced = true;
-            let selected = source::selected(&tree, &qualified.address, &mut cache, stop).await?;
-            if !is_context_entry(&selected) {
+            let Some(selected) =
+                select_context_entry(&tree, &qualified.address, &mut cache, stop).await?
+            else {
                 continue;
-            }
+            };
             let source::Selected { data, item, row } = selected;
             let header = format_context_entry_header(&data, &item, &row).await?;
             stream::write_bytes(writer, header.as_bytes(), stop).await?;
@@ -1258,10 +1296,11 @@ pub(crate) async fn readable_context_tail(
             }
             anchor = Some(qualified.address.clone());
             advanced = true;
-            let selected = source::selected(&tree, &qualified.address, &mut cache, stop).await?;
-            if !is_context_entry(&selected) {
+            let Some(selected) =
+                select_context_entry(&tree, &qualified.address, &mut cache, stop).await?
+            else {
                 continue;
-            }
+            };
             if !entries.is_empty() && used_bytes >= max_bytes {
                 truncated = true;
                 break 'pages;

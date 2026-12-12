@@ -361,34 +361,70 @@ pub(super) async fn search_anchor(
     tree: &SourceTree,
     address: &wire::HistoryRowAddress,
     order: wire::HistoryOrder,
+    field: maka_agent_state::recall::Field,
     cache: &mut Cache,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<Option<(wire::HistoryRowAddress, wire::HistoryOrder)>, String> {
     if stop.is_cancelled() {
         return Err("agent_history_cancelled".into());
     }
-    match tree
+    let item = tree
         .item(address)
         .await
-        .map_err(|error| error.to_string())?
-    {
-        SourceItem::Canonical(item) => {
-            use maka_agent_facts::executor::Output;
-            if !matches!(
-                item.recorded.fact,
-                Fact::ExternalTaskObserved {
-                    output: Output::OutputDelta { .. } | Output::ThinkingDelta { .. },
-                    ..
-                }
-            ) {
-                return Ok(
-                    projection::visible(&item.recorded.fact).then(|| (address.clone(), order))
-                );
-            }
+        .map_err(|error| error.to_string())?;
+    let SourceItem::Canonical(canonical) = &item else {
+        return Ok(Some((address.clone(), order)));
+    };
+    use maka_agent_facts::{cells::CellEvent, executor::Output};
+    if !matches!(
+        canonical.recorded.fact,
+        Fact::ExternalTaskObserved {
+            output: Output::OutputDelta { .. } | Output::ThinkingDelta { .. },
+            ..
         }
-        SourceItem::Imported { .. } => return Ok(Some((address.clone(), order))),
+    ) {
+        if !projection::visible(&canonical.recorded.fact) {
+            return Ok(None);
+        }
+        if field != maka_agent_state::recall::Field::Receipt
+            && matches!(
+                canonical.recorded.fact,
+                Fact::LocalToolReturned { .. }
+                    | Fact::HostToolResultRecorded { .. }
+                    | Fact::OperationObserved { .. }
+                    | Fact::ToolResultAccepted { .. }
+                    | Fact::ModelObserved {
+                        part: maka_agent_facts::model::ModelPart::ToolResult { .. },
+                        ..
+                    }
+                    | Fact::ExternalEffect {
+                        event: maka_agent_facts::external_effects::ExternalEffectEvent::Returned { .. }
+                            | maka_agent_facts::external_effects::ExternalEffectEvent::Observed { .. },
+                    }
+                    | Fact::Cell {
+                        event: CellEvent::ChildObserved { .. }
+                            | CellEvent::ChildResultRecorded { .. }
+                            | CellEvent::LocalChildReturned { .. },
+                    }
+            )
+        {
+            let selected = project_item(tree, address, order, item, cache, stop).await?;
+            if superseded_tool_result(tree, &selected, cache, stop)
+                .await?
+                .is_some()
+            {
+                return Ok(None);
+            }
+            return Ok(Some((
+                selected.row.chunk.position,
+                selected.row.chunk.order,
+            )));
+        }
+        return Ok(Some((address.clone(), order)));
     }
-    let row = unpaired(tree, address, Some(order), cache, stop).await?.row;
+    let row = project_item(tree, address, order, item, cache, stop)
+        .await?
+        .row;
     if row.visible {
         return Ok(Some((row.chunk.position, row.chunk.order)));
     }
@@ -433,6 +469,33 @@ fn order_cmp(left: &wire::HistoryOrder, right: &wire::HistoryOrder) -> std::cmp:
         .cmp(&right.path)
         .then(left.item_index.cmp(&right.item_index))
 }
+pub(super) async fn group_contains_after(
+    tree: &SourceTree,
+    anchor: &Selected,
+    target: &wire::HistoryRowAddress,
+    include_thinking: bool,
+    cache: &mut Cache,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<bool, String> {
+    let Some(turn) = turn_key(&anchor.row.chunk) else {
+        return Ok(false);
+    };
+    Ok(!Box::pin(scan_window(
+        tree,
+        Some(anchor.row.chunk.position.clone()),
+        false,
+        include_thinking,
+        1,
+        cache,
+        None,
+        Shape::GroupMembers,
+        Some((&turn, target)),
+        stop,
+    ))
+    .await?
+    .is_empty())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Window scanning binds source tree, cursor direction, view shape, turn scope, cache and cancellation"
@@ -459,6 +522,7 @@ pub(super) fn window<'a>(
         cache,
         turn,
         shape,
+        None,
         stop,
     ))
 }
@@ -476,11 +540,12 @@ async fn scan_window(
     cache: &mut Cache,
     turn: Option<RunRows>,
     shape: Shape,
+    stop_at: Option<(&TurnKey, &wire::HistoryRowAddress)>,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<Selected>, String> {
     let origin = anchor.clone();
     let mut bound = anchor;
-    let mut exclude_anchor = false;
+    let mut exclude_anchor = stop_at.is_some();
     let mut rows = Vec::new();
     let mut folded = None;
     let mut first = true;
@@ -500,6 +565,7 @@ async fn scan_window(
         };
         let page_size = match shape {
             Shape::Groups { .. } => 32,
+            _ if stop_at.is_some() => 32,
             _ => limit.saturating_add(1).min(32) as u32,
         };
         let mut positions = tree
@@ -590,6 +656,9 @@ async fn scan_window(
                         && folded.is_some_and(|(run, _)| qualified.run == Some(run))
                         && row.row.chunk.role == wire::Role::Assistant
                         && !row.row.chunk.final_output)
+                    || superseded_tool_result(tree, &row, cache, stop)
+                        .await?
+                        .is_some()
                 {
                     continue;
                 }
@@ -659,15 +728,31 @@ async fn scan_window(
             {
                 continue;
             }
+            if superseded_tool_result(tree, &row, cache, stop)
+                .await?
+                .is_some()
+            {
+                continue;
+            }
             let step = step(&row.row.chunk);
             match shape {
                 Shape::Rows => rows.push(row),
                 Shape::GroupMembers => {
                     let key = turn_key(&row.row.chunk);
-                    if !step || *steps_turn.get_or_insert_with(|| key.clone()) != key {
-                        return Ok(rows);
+                    if let Some((turn, target)) = stop_at {
+                        if !step || key.as_ref() != Some(turn) {
+                            return Ok(rows);
+                        }
+                        if row.row.chunk.position == *target {
+                            rows.push(row);
+                            return Ok(rows);
+                        }
+                    } else {
+                        if !step || *steps_turn.get_or_insert_with(|| key.clone()) != key {
+                            return Ok(rows);
+                        }
+                        rows.push(row);
                     }
-                    rows.push(row);
                 }
                 Shape::Steps => {
                     let key = turn_key(&row.row.chunk);
@@ -1358,6 +1443,29 @@ impl Pairing {
         true
     }
 }
+pub(super) async fn superseded_tool_result(
+    tree: &SourceTree,
+    row: &Selected,
+    cache: &mut Cache,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<Option<wire::HistoryRowAddress>, String> {
+    if row.row.chunk.role != wire::Role::ToolResult
+        || matches!(
+            &row.item,
+            SourceItem::Canonical(item)
+                if matches!(item.recorded.fact, Fact::ExternalTaskObserved { .. })
+        )
+    {
+        return Ok(None);
+    }
+    let Some((paired, _)) = resolve_pair(tree, row, cache, stop).await? else {
+        return Ok(None);
+    };
+    Ok(paired
+        .result
+        .filter(|result| result.position != row.row.chunk.position)
+        .map(|result| result.position))
+}
 pub(super) async fn pair(
     tree: &SourceTree,
     row: &mut Selected,
@@ -1373,6 +1481,18 @@ async fn pair_with_call_order(
     cache: &mut Cache,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<Option<wire::HistoryOrder>, String> {
+    let Some((paired, call_order)) = resolve_pair(tree, row, cache, stop).await? else {
+        return Ok(None);
+    };
+    row.row.chunk.tool = Some(paired);
+    Ok(call_order)
+}
+async fn resolve_pair(
+    tree: &SourceTree,
+    row: &Selected,
+    cache: &mut Cache,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<Option<(wire::Tool, Option<wire::HistoryOrder>)>, String> {
     let Some(tool) = &row.row.chunk.tool else {
         return Ok(None);
     };
@@ -1387,11 +1507,7 @@ async fn pair_with_call_order(
         tool.tool_use_id.clone(),
     );
     if let Some(cached) = cache.tools.get(&key) {
-        if let Some((paired, call_order)) = cached {
-            row.row.chunk.tool = Some(paired.clone());
-            return Ok(call_order.clone());
-        }
-        return Ok(None);
+        return Ok(cached.clone());
     }
     let id = tool.tool_use_id.clone();
     let mut paired = tool.clone();
@@ -1409,6 +1525,7 @@ async fn pair_with_call_order(
         if positions.is_empty() {
             break;
         }
+        let done = positions.len() < 32;
         after = positions.last().map(|row| row.address.clone());
         for position in positions {
             if position.address.path() != address.path()
@@ -1426,11 +1543,13 @@ async fn pair_with_call_order(
                 return Ok(None);
             }
         }
+        if done {
+            break;
+        }
     }
-    let call_order = pairing.call_order;
-    row.row.chunk.tool = Some(paired.clone());
-    cache.tools.insert(key, Some((paired, call_order.clone())));
-    Ok(call_order)
+    let result = (paired, pairing.call_order);
+    cache.tools.insert(key, Some(result.clone()));
+    Ok(Some(result))
 }
 pub(super) fn display_field(row: &projection::Row, view: wire::HistoryView) -> Option<SourceField> {
     if view == wire::HistoryView::Text
@@ -1533,17 +1652,26 @@ pub(crate) async fn source(
                 if page.is_empty() {
                     break;
                 }
+                let done = page.len() < 32;
                 for qualified in &page {
                     let row = selected(&tree, &qualified.address, &mut cache, &scope.cancellation)
                         .await?;
-                    if row
-                        .row
-                        .fields
-                        .iter()
-                        .any(|(field, _)| *field == input.field)
-                    {
+                    if input.field == wire::SourceField::Result && !row.row.visible {
+                        continue;
+                    }
+                    if resolve_source_field(&row.row, input.field).is_some() {
+                        if input.field == wire::SourceField::Result
+                            && superseded_tool_result(&tree, &row, &mut cache, &scope.cancellation)
+                                .await?
+                                .is_some()
+                        {
+                            continue;
+                        }
                         found = Some(qualified.address.clone());
                     }
+                }
+                if done {
+                    break;
                 }
                 after = page.last().map(|row| row.address.clone());
             }
@@ -1592,6 +1720,26 @@ pub(crate) async fn snapshot_source(
     let selected = selected(&tree, &address, &mut Cache::default(), stop).await?;
     source_value(&selected, field, path, position, stop).await
 }
+fn resolve_source_field(row: &projection::Row, field: SourceField) -> Option<&projection::Field> {
+    row.fields
+        .iter()
+        .find(|(kind, _)| *kind == field)
+        .or_else(|| {
+            (field == SourceField::Result)
+                .then(|| {
+                    row.fields.iter().find(|(kind, value)| {
+                        *kind == SourceField::Receipt
+                            && matches!(
+                                value,
+                                projection::Field::Receipt(_)
+                                    | projection::Field::CellChildReceipt { .. }
+                            )
+                    })
+                })
+                .flatten()
+        })
+        .map(|(_, value)| value)
+}
 async fn source_value(
     selected: &Selected,
     field: SourceField,
@@ -1600,12 +1748,7 @@ async fn source_value(
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<wire::HistorySource, String> {
     let row = &selected.row;
-    let value = &row
-        .fields
-        .iter()
-        .find(|(kind, _)| *kind == field)
-        .ok_or("agent_history_field_invalid")?
-        .1;
+    let value = resolve_source_field(row, field).ok_or("agent_history_field_invalid")?;
     let RenderedExcerpt {
         format,
         offset,

@@ -31,7 +31,7 @@ use std::{
     sync::{Arc, LazyLock, Weak},
 };
 use tokio_util::sync::CancellationToken;
-mod produce;
+pub(in crate::session_history) mod produce;
 mod query;
 pub(in crate::session_history) use query::{FindInput, LocalFindPage, LocalFound, LocalLandmark};
 const VERSION: i64 = 6;

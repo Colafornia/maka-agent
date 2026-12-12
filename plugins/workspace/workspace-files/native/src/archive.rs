@@ -104,7 +104,9 @@ pub(super) async fn read(
             )
             .await
         }
-        ToolResultSource::Direct(source) | ToolResultSource::Provider(source) => {
+        ToolResultSource::Direct(source)
+        | ToolResultSource::Provider(source)
+        | ToolResultSource::OperationReply(source) => {
             maka_agent_facts::read::json_page(
                 source,
                 tool_name,

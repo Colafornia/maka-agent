@@ -63,6 +63,7 @@ pub enum ToolResultSource {
     },
     Direct(JsonSource),
     Provider(JsonSource),
+    OperationReply(JsonSource),
 }
 pub struct ReturnedToolSource {
     envelope: JsonSource,
@@ -116,6 +117,20 @@ enum OperationProjectionPart {
 }
 
 impl JsonProjectionSource {
+    pub async fn display_value(self, budget: Arc<dyn SourceBudget>) -> io::Result<JsonSource> {
+        match self.0 {
+            JsonProjection::FromOperation {
+                reply,
+                reader,
+                part: OperationProjectionPart::Receipt,
+            } => {
+                let (reply, _) = reader.operation_source(reply, &budget).await?;
+                ToolResultReader::operation_reply_display(reply, budget).await
+            }
+            other => Self(other).value(budget).await,
+        }
+    }
+
     pub async fn value(self, budget: Arc<dyn SourceBudget>) -> io::Result<JsonSource> {
         match self.0 {
             JsonProjection::Inline(value) => Ok(value),
@@ -176,13 +191,15 @@ impl ToolResultSource {
             Self::External { body, reader } => Ok(Some(
                 ToolResultFields::read(body, reader.as_ref(), budget).await?,
             )),
-            Self::Direct(_) | Self::Provider(_) => Ok(None),
+            Self::Direct(_) | Self::Provider(_) | Self::OperationReply(_) => Ok(None),
         }
     }
 
     pub async fn value(self, budget: Arc<dyn SourceBudget>) -> io::Result<JsonSource> {
         match self {
-            Self::Direct(source) | Self::Provider(source) => Ok(source),
+            Self::Direct(source) | Self::Provider(source) | Self::OperationReply(source) => {
+                Ok(source)
+            }
             source => {
                 source
                     .fields(budget.clone())
@@ -389,6 +406,22 @@ impl ToolResultFields {
             return Err(invalid("unsupported durable projection kind"));
         };
         Ok(Some(projection))
+    }
+
+    pub async fn display_value(&self, budget: Arc<dyn SourceBudget>) -> io::Result<JsonSource> {
+        match &self.output {
+            OutputSource::Operation { reply, reader } => {
+                let (reply, _) = reader.operation_source(reply.clone(), &budget).await?;
+                ToolResultReader::operation_reply_display(reply, budget).await
+            }
+            OutputSource::Inline(output) => {
+                let (format, value) = output_fields(output, &budget).await?;
+                if json::text_eq(&format, "operation", budget.clone()).await? {
+                    return ToolResultReader::operation_reply_display(value, budget).await;
+                }
+                self.value(budget).await
+            }
+        }
     }
 
     pub async fn value(&self, budget: Arc<dyn SourceBudget>) -> io::Result<JsonSource> {
@@ -678,6 +711,52 @@ impl ToolResultReader {
             return Ok(reply_source);
         }
         Ok(self.operation_source(reply_source, &budget).await?.0)
+    }
+
+    pub async fn operation_reply_display(
+        reply: JsonSource,
+        budget: Arc<dyn SourceBudget>,
+    ) -> io::Result<JsonSource> {
+        let receipt = required(&reply, &["receipt"], &budget).await?.source;
+        let receipt_kind = required(&receipt, &["kind"], &budget).await?.text()?;
+        if json::text_eq(&receipt_kind, "not_recorded", budget.clone()).await? {
+            return Ok(JsonSource::new(literal(
+                br#""operation receipt not recorded""#,
+            )));
+        }
+        if json::text_eq(&receipt_kind, "unavailable", budget.clone()).await? {
+            return Ok(required(&receipt, &["diagnostic"], &budget).await?.source);
+        }
+        if !json::text_eq(&receipt_kind, "recorded", budget.clone()).await? {
+            return Err(invalid("unsupported operation receipt kind"));
+        }
+        let outcome = required(&receipt, &["outcome"], &budget).await?.source;
+        let outcome_kind = required(&outcome, &["kind"], &budget).await?.text()?;
+        if json::text_eq(&outcome_kind, "returned", budget.clone()).await? {
+            let result = required(&outcome, &["result"], &budget).await?.source;
+            let result_kind = required(&result, &["kind"], &budget).await?.text()?;
+            if json::text_eq(&result_kind, "success", budget.clone()).await? {
+                return Ok(required(&result, &["value"], &budget).await?.source);
+            }
+            if json::text_eq(&result_kind, "failure", budget.clone()).await? {
+                return Ok(required(&result, &["diagnostic"], &budget).await?.source);
+            }
+            return Err(invalid("unsupported operation outcome result kind"));
+        }
+        if json::text_eq(&outcome_kind, "unknown", budget.clone()).await? {
+            return Ok(required(&outcome, &["diagnostic"], &budget).await?.source);
+        }
+        if json::text_eq(&outcome_kind, "not_executed", budget.clone()).await? {
+            return Ok(JsonSource::new(literal(
+                br#""operation prevented before start""#,
+            )));
+        }
+        if json::text_eq(&outcome_kind, "unresolved", budget.clone()).await? {
+            return Ok(JsonSource::new(literal(
+                br#""operation outcome unresolved""#,
+            )));
+        }
+        Err(invalid("unsupported operation outcome kind"))
     }
 
     pub async fn cell_report(
@@ -1009,14 +1088,19 @@ impl ToolResultReader {
                     .await?;
                 returned = true;
             } else if json::text_eq(&kind, "observed_operation", budget.clone()).await? {
-                source = self
+                let reply = self
                     .operation_source(present(reply)?.source, &budget)
                     .await?
                     .0;
+                return Ok(ToolResultSource::OperationReply(reply));
             } else if json::text_eq(&kind, "operation", budget.clone()).await? {
                 let result = present(result)?;
                 if result.kind == JsonKind::Null {
-                    source = present(reply)?.source;
+                    let reply = self
+                        .operation_source(present(reply)?.source, &budget)
+                        .await?
+                        .0;
+                    return Ok(ToolResultSource::OperationReply(reply));
                 } else {
                     let reference = reference_value(result, &budget).await?;
                     source = self
@@ -1605,5 +1689,144 @@ impl ByteCursor for Cursor {
                 eof: self.offset == self.source.range.end,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod operation_reply_display_tests {
+    use super::*;
+    use crate::session_history::snapshot::navigation::produce::Budget;
+    use maka_agent_facts::model::prompt_source::source::{SourceBudget, SourceBytes};
+    use maka_plugin_core::operation::{
+        NotExecutedProof, OperationCleanup, OperationOutcome as O, OperationReply,
+        OperationResult as R, Receipt, RecoveryRef,
+    };
+    use serde_json::{Value, json};
+
+    async fn read_text(src: JsonSource, budget: Arc<dyn SourceBudget>) -> String {
+        let mut cursor = src.into_bytes().open(budget.clone());
+        let mut buf = budget.allocate(256).await.unwrap();
+        let mut out = Vec::new();
+        loop {
+            let chunk = cursor.read_chunk(buf).await.unwrap();
+            out.extend_from_slice(&chunk.buffer.as_ref()[..chunk.bytes_read]);
+            buf = chunk.buffer;
+            if chunk.eof {
+                break;
+            }
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    #[tokio::test]
+    async fn operation_reply_display_strips_envelopes_across_all_receipt_states() {
+        let budget: Arc<dyn SourceBudget> =
+            Arc::new(Budget(Arc::new(tokio::sync::Semaphore::new(64 * 1024))));
+        let digest = format!("sha256-{}", "0".repeat(64));
+        let reference: RecoveryRef = serde_json::from_value(json!({
+            "source": {"stateDomain": "a".repeat(64), "deployment": uuid::Uuid::from_u128(1), "revision": 1},
+            "namespace": [], "export": "e", "method": "m",
+            "operation": uuid::Uuid::from_u128(2), "fingerprint": digest,
+            "contract": {"name": "c", "version": 1, "transport": "local", "digest": digest},
+            "recovery": "journal_v1"
+        })).unwrap();
+        let rec = |outcome| Receipt::Recorded {
+            outcome,
+            cleanup: OperationCleanup::Confirmed,
+        };
+        let cases: [(Receipt, Option<Value>); 7] = [
+            (
+                rec(O::Returned {
+                    result: R::Success {
+                        value: json!({"ok": 42}),
+                    },
+                }),
+                Some(json!({"ok": 42})),
+            ),
+            (
+                rec(O::Returned {
+                    result: R::Failure {
+                        diagnostic: "boom".into(),
+                    },
+                }),
+                Some(json!("boom")),
+            ),
+            (
+                rec(O::Unknown {
+                    diagnostic: "uncertain".into(),
+                }),
+                Some(json!("uncertain")),
+            ),
+            (
+                rec(O::NotExecuted {
+                    proof: NotExecutedProof::ProviderPreventedBeforeStart,
+                }),
+                None,
+            ),
+            (rec(O::Unresolved), None),
+            (Receipt::NotRecorded, None),
+            (
+                Receipt::Unavailable {
+                    diagnostic: "offline".into(),
+                },
+                Some(json!("offline")),
+            ),
+        ];
+        for (receipt, expected) in cases {
+            let bytes = serde_json::to_vec(&OperationReply {
+                reference: reference.clone(),
+                receipt,
+            })
+            .unwrap();
+            let display = ToolResultReader::operation_reply_display(
+                JsonSource::new(SourceBytes::Inline(bytes.into())),
+                budget.clone(),
+            )
+            .await
+            .unwrap();
+            let raw = read_text(display, budget.clone()).await;
+            assert!(!raw.contains("stateDomain") && !raw.contains("cleanup"));
+            let value: Value = serde_json::from_str(&raw).unwrap();
+            match expected {
+                Some(want) => assert_eq!(value, want),
+                None => assert!(value.as_str().is_some_and(|s| !s.is_empty())),
+            }
+        }
+        let bogus = serde_json::to_vec(&json!({"receipt": {"kind": "bogus"}})).unwrap();
+        assert!(
+            ToolResultReader::operation_reply_display(
+                JsonSource::new(SourceBytes::Inline(bogus.into())),
+                budget.clone()
+            )
+            .await
+            .is_err()
+        );
+
+        let failure = OperationReply {
+            reference,
+            receipt: rec(O::Returned {
+                result: R::Failure {
+                    diagnostic: "boom".into(),
+                },
+            }),
+        };
+        let inline = JsonSource::new(SourceBytes::Inline(
+            serde_json::to_vec(&json!({"output": {"format": "operation", "value": failure}}))
+                .unwrap()
+                .into(),
+        ));
+        let fields = ToolResultFields::read(&inline, None, budget.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            read_text(
+                fields.display_value(budget.clone()).await.unwrap(),
+                budget.clone()
+            )
+            .await,
+            r#""boom""#
+        );
+        let raw = read_text(fields.value(budget.clone()).await.unwrap(), budget).await;
+        assert!(raw.contains("stateDomain") && raw.contains("cleanup"));
     }
 }

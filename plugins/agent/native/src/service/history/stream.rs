@@ -158,6 +158,15 @@ pub(super) async fn result_value(
     if let ToolResultSource::Direct(source) | ToolResultSource::Provider(source) = selected {
         return Ok(source);
     }
+    if let ToolResultSource::OperationReply(reply) = selected {
+        return if display {
+            ToolResultReader::operation_reply_display(reply, budget.clone())
+                .await
+                .map_err(|error| error.to_string())
+        } else {
+            Ok(reply)
+        };
+    }
     let fields = selected
         .fields(budget.clone())
         .await
@@ -172,7 +181,7 @@ pub(super) async fn result_value(
             Some(ToolProjectionSource::Text(value)) => return Ok(value.source),
             Some(ToolProjectionSource::Json(value)) => {
                 return value
-                    .value(budget.clone())
+                    .display_value(budget.clone())
                     .await
                     .map_err(|error| error.to_string());
             }
@@ -187,7 +196,12 @@ pub(super) async fn result_value(
                 )));
             }
             None if !optional_projection => return Err("agent_history_projection_missing".into()),
-            None => {}
+            None => {
+                return fields
+                    .display_value(budget.clone())
+                    .await
+                    .map_err(|error| error.to_string());
+            }
         }
     }
     fields
@@ -609,6 +623,20 @@ async fn field_source(
 ) -> Result<FieldSource, String> {
     use maka_agent_state::session_history::source_tree::SourceItem;
     match (field, item, data) {
+        (
+            projection::Field::Receipt(reply) | projection::Field::CellChildReceipt { reply, .. },
+            SourceItem::Canonical(item),
+            _,
+        ) if display => {
+            let receipt = data::tool_reader(data, item.recorded.run, stop)
+                .operation_reply(reply, budget.clone())
+                .await
+                .map_err(|error| error.to_string())?;
+            let value = ToolResultReader::operation_reply_display(receipt, budget.clone())
+                .await
+                .map_err(|error| error.to_string())?;
+            selected_json(value, path, budget).await
+        }
         (projection::Field::Receipt(reply), SourceItem::Canonical(item), _) => {
             let receipt = data::tool_reader(data, item.recorded.run, stop)
                 .operation_reply(reply, budget.clone())
