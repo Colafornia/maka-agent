@@ -409,6 +409,10 @@
       "plugins/agent/state/migrations/0103_room_wakes.sql": {
         "version": 103,
         "sha384": "958c602d0aef9dcd9f9700784ed5e09a4c674c66751889b9b24635e3878270afd4314b689e104117791d55bc57f1b657"
+      },
+      "plugins/agent/state/migrations/0104_recall_tool_stages.sql": {
+        "version": 104,
+        "sha384": "3415cd0b5846bed39ec40f31da014e09ca635203fc2c1f2e74988c1b54594c757bdacdc122e826e8b09e5699e78786c4"
       }
     },
     "checkpoint-repository": {

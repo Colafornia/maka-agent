@@ -130,6 +130,7 @@ impl Recall {
             until: query.until,
             exclude,
             transcript_only,
+            include_internal: false,
         };
         let stop = call.cancellation.child_token();
         let _guard = stop.clone().drop_guard();

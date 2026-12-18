@@ -24,9 +24,10 @@ use maka_agent_facts::{
     executor::Output,
     input::RunInput,
     model::{ModelPart, TextKind, ToolInput},
+    operation::recorded_settlement,
     tool_output::{
-        AcceptedToolResult, CellFinalEvidence, DurableToolProjection, ReturnedToolResult,
-        StoredToolResult, ToolOutput,
+        AcceptedToolResult, CellFinalEvidence, DurableToolProjection, OperationProjection,
+        ReturnedToolResult, StoredToolResult, ToolOutput,
     },
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -66,6 +67,33 @@ fn exact(
     out.ok_or_else(|| invalid("missing Recall content"))
 }
 
+fn display_projection(
+    output: &ToolOutput,
+    candidate: &mut DurableToolProjection,
+) -> Result<(), StoreError> {
+    if let ToolOutput::Operation(reply) = output
+        && let DurableToolProjection::Json { value } = candidate
+        && OperationProjection::is_receipt_value(reply, value)?
+    {
+        *candidate = OperationProjection::display_for_reply(reply);
+    }
+    Ok(())
+}
+
+fn resolve_operation_return(
+    mut stored: maka_agent_facts::tool_output::StoredOperationReturn,
+    reply: maka_plugin_core::operation::OperationReply,
+    layout: MessageLayout,
+) -> Result<ReturnedToolResult, StoreError> {
+    if layout == MessageLayout::Current && matches!(stored.projection, OperationProjection::Receipt)
+    {
+        stored.projection = OperationProjection::Inline {
+            projection: OperationProjection::display_for_reply(&reply),
+        };
+    }
+    stored.resolve(reply).map_err(invalid)
+}
+
 fn tool_return(
     c: &Connection,
     run: RunId,
@@ -75,7 +103,7 @@ fn tool_return(
     let returned: ToolReturn<StoredToolResult> =
         serde_json::from_slice(&exact(c, run, reference, layout)?)?;
     returned.validate().map_err(invalid)?;
-    let body = match returned.body {
+    let mut body = match returned.body {
         StoredToolResult::Inline(body) => *body,
         StoredToolResult::Operation(body) => {
             let reply = crate::operation::read_reply_with_encoding(
@@ -84,7 +112,7 @@ fn tool_return(
                 &body.operation,
                 layout == MessageLayout::Current,
             )?;
-            body.resolve(reply).map_err(invalid)?
+            resolve_operation_return(*body, reply, layout)?
         }
         StoredToolResult::CellCompleted(body) => {
             let result_ref = body
@@ -96,6 +124,9 @@ fn tool_return(
             body.resolve(&obs).map_err(invalid)?
         }
     };
+    if layout == MessageLayout::Current {
+        display_projection(&body.output, &mut body.projection)?;
+    }
     Ok(ToolReturn {
         schema_version: returned.schema_version,
         artifacts: returned.artifacts,
@@ -492,31 +523,16 @@ fn admission_sequence_for(
 }
 
 impl RebuildState {
-    pub(super) fn new(
-        legacy_evidenced: HashSet<String>,
-        active_evidenced: HashSet<String>,
-    ) -> Self {
-        Self::with_fts_mode(legacy_evidenced, active_evidenced, FtsMode::Immediate)
-    }
-
     pub(super) fn new_deferred_fts(
         legacy_evidenced: HashSet<String>,
         active_evidenced: HashSet<String>,
-    ) -> Self {
-        Self::with_fts_mode(legacy_evidenced, active_evidenced, FtsMode::Deferred)
-    }
-
-    fn with_fts_mode(
-        legacy_evidenced: HashSet<String>,
-        active_evidenced: HashSet<String>,
-        fts_mode: FtsMode,
     ) -> Self {
         let mut evidenced = legacy_evidenced.clone();
         evidenced.extend(active_evidenced);
         Self {
             legacy_evidenced,
             evidenced,
-            fts_mode,
+            fts_mode: FtsMode::Deferred,
             completed_cells: HashMap::new(),
             local_returns: HashMap::new(),
             open_deltas: HashMap::new(),
@@ -595,6 +611,7 @@ impl RebuildState {
             session,
             message,
             layout,
+            false,
             &mut FtsSink::from_mode(self.fts_mode),
         )?;
         Ok(())
@@ -1601,7 +1618,15 @@ fn seal_live_external_segments(
             }],
             origin: None,
         };
-        insert_raw(c, &spec.owner, &spec.session_id, message, layout, fts)?;
+        insert_raw(
+            c,
+            &spec.owner,
+            &spec.session_id,
+            message,
+            layout,
+            false,
+            fts,
+        )?;
         match current_ns {
             Some(ns_id) => {
                 c.prepare_cached(
@@ -2255,7 +2280,15 @@ fn insert(
     layout: MessageLayout,
     fts: &mut FtsSink<'_>,
 ) -> Result<i64, StoreError> {
-    insert_raw(c, &spec.owner, &spec.session_id, message, layout, fts)
+    insert_raw(
+        c,
+        &spec.owner,
+        &spec.session_id,
+        message,
+        layout,
+        false,
+        fts,
+    )
 }
 
 fn insert_raw(
@@ -2264,6 +2297,7 @@ fn insert_raw(
     session_id: &str,
     mut message: Message,
     layout: MessageLayout,
+    visible_receipt: bool,
     fts: &mut FtsSink<'_>,
 ) -> Result<i64, StoreError> {
     if message.fields.is_empty() {
@@ -2319,7 +2353,7 @@ fn insert_raw(
         .origin
         .map(|o| serde_json::to_string(&o))
         .transpose()?;
-    let internal = message.fields.iter().all(|f| f.internal);
+    let internal = !visible_receipt && message.fields.iter().all(|f| f.internal);
     let id: i64 = match layout {
         MessageLayout::Current => {
             let body_bytes = i64::try_from(message.body.len())
@@ -2615,6 +2649,22 @@ fn project(
         origin: None,
     };
 
+    let compact = mode == ProjectionMode::CompactV58;
+    let current = layout == MessageLayout::Current;
+    let visible_receipt = current
+        && match &fact.fact {
+            Fact::OperationObserved { reply, .. }
+            | Fact::Cell {
+                event: CellEvent::ChildObserved { reply, .. },
+            } => recorded_settlement(reply).is_some(),
+            Fact::Cell {
+                event:
+                    CellEvent::ChildResultRecorded { .. }
+                    | CellEvent::LocalChildReturned { .. }
+                    | CellEvent::ChildRejected { .. },
+            } => true,
+            _ => false,
+        };
     match rule {
         Rule::Admission => {
             let input: RunInput =
@@ -2722,17 +2772,16 @@ fn project(
             message.role = Role::ToolResult;
             let mut completed_cell = None;
             with_owned_bytes(c, fact.run, output, layout, |bytes| {
-                completed_cell = document::external_returned(bytes, &mut message, &mut |r| {
-                    exact(c, fact.run, r, layout)
-                })?;
+                completed_cell =
+                    document::external_returned(bytes, &mut message, current, &mut |r| {
+                        exact(c, fact.run, r, layout)
+                    })?;
                 Ok(())
             })?;
             message.references.push(output.clone());
             let body_copy = message.body.clone();
             insert(c, spec, message, layout, &mut fts)?;
-            if mode == ProjectionMode::CompactV58
-                && let Some((cell, cell_result_ref)) = completed_cell
-            {
+            if compact && let Some((cell, cell_result_ref)) = completed_cell {
                 supersede_completed_cell(
                     c,
                     spec,
@@ -2779,7 +2828,7 @@ fn project(
                     &mut message,
                     Field::Receipt,
                     &serde_json::to_string(reference)?,
-                    false,
+                    current,
                 );
             }
             message.references.push(result.clone());
@@ -2788,7 +2837,7 @@ fn project(
                 .extend(returned.artifacts.into_iter().map(|a| a.payload));
             let body_copy = message.body.clone();
             let row_id = insert(c, spec, message, layout, &mut fts)?;
-            if mode == ProjectionMode::CompactV58 {
+            if compact {
                 if let Some((cell, digest)) = completed_cell {
                     supersede_completed_cell(
                         c,
@@ -2830,6 +2879,11 @@ fn project(
             message.references.push(result.clone());
             let accepted: AcceptedToolResult =
                 serde_json::from_slice(&exact(c, fact.run, result, layout)?)?;
+            let receipt_field = if current {
+                Field::Receipt
+            } else {
+                Field::Result
+            };
             match accepted {
                 AcceptedToolResult::RecoveredCell { cell, evidence } => {
                     let completed_digest = match &evidence {
@@ -2840,20 +2894,10 @@ fn project(
                         CellFinalEvidence::Completed { result } => result.clone(),
                         CellFinalEvidence::Interrupted { report } => report.clone(),
                     });
-                    cell_final(
-                        c,
-                        fact.run,
-                        cell,
-                        evidence,
-                        &mut message,
-                        mode == ProjectionMode::CompactV58,
-                        layout,
-                    )?;
+                    cell_final(c, fact.run, cell, evidence, &mut message, compact, layout)?;
                     let body_copy = message.body.clone();
                     insert(c, spec, message, layout, &mut fts)?;
-                    if mode == ProjectionMode::CompactV58
-                        && let Some(digest) = completed_digest
-                    {
+                    if compact && let Some(digest) = completed_digest {
                         supersede_completed_cell(
                             c, spec, fact.run, cell, &digest, sequence, &body_copy, false, state,
                             layout, &mut fts,
@@ -2886,7 +2930,7 @@ fn project(
                         .extend(returned.artifacts.into_iter().map(|a| a.payload));
                     let body_copy = message.body.clone();
                     insert(c, spec, message, layout, &mut fts)?;
-                    if mode == ProjectionMode::CompactV58 {
+                    if compact {
                         if let Some((cell, digest)) = completed_cell {
                             supersede_completed_cell(
                                 c,
@@ -2933,9 +2977,9 @@ fn project(
                         .map_err(invalid)?;
                     field(
                         &mut message,
-                        Field::Result,
+                        receipt_field,
                         &serde_json::to_string(&reply)?,
-                        false,
+                        current,
                     );
                     field(
                         &mut message,
@@ -2957,18 +3001,34 @@ fn project(
                     )?;
                     field(
                         &mut message,
-                        Field::Result,
+                        receipt_field,
                         &serde_json::to_string(&reply)?,
-                        false,
+                        current,
                     );
+                    if current {
+                        field(
+                            &mut message,
+                            Field::Result,
+                            &document::operation_search_text(&reply),
+                            false,
+                        );
+                    }
                 }
                 AcceptedToolResult::Operation { reply, result } => {
                     field(
                         &mut message,
-                        Field::Result,
+                        receipt_field,
                         &serde_json::to_string(&reply)?,
-                        false,
+                        current,
                     );
+                    if current && result.is_none() {
+                        field(
+                            &mut message,
+                            Field::Result,
+                            &document::operation_search_text(&reply),
+                            false,
+                        );
+                    }
                     if let Some(result) = result {
                         let returned = tool_return(c, fact.run, &result, layout)?;
                         returned
@@ -2995,9 +3055,7 @@ fn project(
             Output::OutputDelta { message_id, text }
             | Output::ThinkingDelta { message_id, text } => {
                 let thinking = matches!(output, Output::ThinkingDelta { .. });
-                if mode == ProjectionMode::CompactV58
-                    && let Fact::ExternalTaskObserved { task, .. } = &fact.fact
-                {
+                if compact && let Fact::ExternalTaskObserved { task, .. } = &fact.fact {
                     if let Some(rebuild_state) = state {
                         if !rebuild_state
                             .legacy_evidenced
@@ -3078,7 +3136,7 @@ fn project(
                 } else {
                     serde_json::to_string(event)?
                 };
-                field(&mut message, Field::Receipt, &receipt, false);
+                field(&mut message, Field::Receipt, &receipt, current);
             }
             match event {
                 CellEvent::LocalChildReturned { result, .. }
@@ -3103,7 +3161,7 @@ fn project(
                                 &body.operation,
                                 layout == MessageLayout::Current,
                             )?;
-                            let body = body.resolve(reply).map_err(invalid)?;
+                            let body = resolve_operation_return(*body, reply, layout)?;
                             (
                                 receipt,
                                 CellReturnedResult {
@@ -3114,13 +3172,13 @@ fn project(
                             )
                         }
                     };
-                    if mode == ProjectionMode::CompactV58 {
-                        // Keep Field::Receipt at field.key=0 so Field::Result stays at field.key=1
-                        // for agent_memory_operation_field_source while preserving searchable
-                        // contract/method names without UUID or SHA-256 trigram noise.
-                        field(&mut message, Field::Receipt, &compact_receipt, false);
+                    if compact {
+                        field(&mut message, Field::Receipt, &compact_receipt, current);
                     }
-                    if let Some(value) = body.projection {
+                    if let Some(mut value) = body.projection {
+                        if current {
+                            display_projection(&body.output, &mut value)?;
+                        }
                         value.validate(&spec.session_id).map_err(invalid)?;
                         field(&mut message, Field::Result, &projection(value), false);
                     } else {
@@ -3132,6 +3190,12 @@ fn project(
                                 &mut message,
                                 Field::Result,
                                 &serde_json::to_string(&value)?,
+                                false,
+                            ),
+                            ToolOutput::Operation(reply) if current => field(
+                                &mut message,
+                                Field::Result,
+                                &document::operation_search_text(&reply),
                                 false,
                             ),
                             _ => {}
@@ -3147,7 +3211,7 @@ fn project(
                     field(&mut message, Field::Body, &source, false);
                 }
                 CellEvent::ChildPrepared { name, input, .. } => {
-                    if mode == ProjectionMode::CompactV58 {
+                    if compact {
                         message.role = Role::ToolCall;
                         field(&mut message, Field::ToolName, name, false);
                     }
@@ -3155,21 +3219,19 @@ fn project(
                     field(&mut message, Field::Arguments, &json_text(&input), false);
                 }
                 CellEvent::ChildApprovalRecorded { input, .. } => {
-                    if mode == ProjectionMode::CompactV58 {
+                    if compact {
                         field(
                             &mut message,
                             Field::Receipt,
                             "child_approval_recorded",
-                            false,
+                            current,
                         );
                     }
                     let input: Value = serde_json::from_slice(&exact(c, fact.run, input, layout)?)?;
                     field(&mut message, Field::Arguments, &json_text(&input), false);
                 }
                 CellEvent::ChildDisplayRecorded { display, .. } => {
-                    if mode == ProjectionMode::CompactV58
-                        && let Some(title) = document::display_title(display)
-                    {
+                    if compact && let Some(title) = document::display_title(display) {
                         field(&mut message, Field::Body, title, false);
                     }
                 }
@@ -3182,7 +3244,7 @@ fn project(
                             result: result.clone(),
                         },
                         &mut message,
-                        mode == ProjectionMode::CompactV58,
+                        compact,
                         layout,
                     )?;
                     let body_len = message.body.len();
@@ -3204,7 +3266,7 @@ fn project(
                             report: report.clone(),
                         },
                         &mut message,
-                        mode == ProjectionMode::CompactV58,
+                        compact,
                         layout,
                     )?;
                 }
@@ -3218,43 +3280,77 @@ fn project(
                     field(&mut message, Field::Body, &json_text(&value), false);
                 }
                 CellEvent::ChildObserved { reply, .. } => {
-                    if mode == ProjectionMode::CompactV58 {
-                        // Ref-backed receipts store only compact contract/method names here so the
-                        // row stays visible to live history and contract searches while the giant
-                        // operation payload is indexed once by ChildResultRecorded.
+                    if compact {
                         let receipt =
                             if maka_agent_facts::operation::result_reference(reply).is_some() {
                                 compact_operation_receipt(&reply.reference)
                             } else {
                                 serde_json::to_string(event)?
                             };
-                        field(&mut message, Field::Receipt, &receipt, false);
+                        field(&mut message, Field::Receipt, &receipt, current);
+                    }
+                    if visible_receipt {
+                        let reply = crate::operation::read_reply_with_encoding(
+                            c, fact.run, reply, current,
+                        )?;
+                        field(
+                            &mut message,
+                            Field::Result,
+                            &document::operation_search_text(&reply),
+                            false,
+                        );
                     }
                 }
-                _ => {
-                    // Any remaining compact CellEvent variant (e.g., ChildRejected) keeps its
-                    // diagnostic JSON receipt.
-                    if mode == ProjectionMode::CompactV58 {
-                        let receipt = serde_json::to_string(event)?;
-                        field(&mut message, Field::Receipt, &receipt, false);
+                CellEvent::ChildRejected { diagnostic, .. } if current => {
+                    if compact {
+                        field(
+                            &mut message,
+                            Field::Receipt,
+                            &serde_json::to_string(event)?,
+                            true,
+                        );
                     }
+                    field(&mut message, Field::Result, diagnostic, false);
                 }
+                _ if compact => field(
+                    &mut message,
+                    Field::Receipt,
+                    &serde_json::to_string(event)?,
+                    current,
+                ),
+                _ => {}
             }
         }
         Rule::Receipt(reply) => {
             message.role = Role::ToolResult;
-            let reply = crate::operation::read_reply_with_encoding(
-                c,
-                fact.run,
-                reply,
-                layout == MessageLayout::Current,
-            )?;
-            field(
-                &mut message,
-                Field::Receipt,
-                &serde_json::to_string(&reply)?,
-                false,
-            );
+            if current && compact {
+                field(
+                    &mut message,
+                    Field::Receipt,
+                    &serde_json::to_string(reply)?,
+                    true,
+                );
+            }
+            if !current || !compact || visible_receipt {
+                let reply =
+                    crate::operation::read_reply_with_encoding(c, fact.run, reply, current)?;
+                if !current || !compact {
+                    field(
+                        &mut message,
+                        Field::Receipt,
+                        &serde_json::to_string(&reply)?,
+                        current,
+                    );
+                }
+                if visible_receipt {
+                    field(
+                        &mut message,
+                        Field::Result,
+                        &document::operation_search_text(&reply),
+                        false,
+                    );
+                }
+            }
         }
         Rule::Failure(diagnostic) => {
             message.role = Role::Failure;
@@ -3274,7 +3370,15 @@ fn project(
             }
         }
     }
-    insert(c, spec, message, layout, &mut fts)?;
+    insert_raw(
+        c,
+        &spec.owner,
+        &spec.session_id,
+        message,
+        layout,
+        visible_receipt,
+        &mut fts,
+    )?;
     Ok(())
 }
 
@@ -3366,7 +3470,11 @@ fn index_fact_with_sink(
         state,
         pending_fts,
     ) {
-        Ok(()) => {}
+        Ok(()) => {
+            if layout == MessageLayout::Current {
+                super::stages::index(c, spec, fact, sequence)?;
+            }
+        }
         Err(error)
             if matches!(
                 error,
@@ -3689,19 +3797,14 @@ pub(super) fn rebuild(
     store: &RecallStore,
     session: &str,
 ) -> Result<(), StoreError> {
-    store.session(session)?;
     let owner = store.key()?;
-    let legacy = load_legacy_evidenced(c)?;
-    let active = load_active_evidenced(c)?;
-    let mut state = RebuildState::new(legacy, active);
-    rebuild_session(
-        c,
-        &store.owner,
-        &owner,
-        session,
-        MessageLayout::Current,
-        Some(&mut state),
-    )
+    if crate::cold_archive::thaw_in_tx(c, &owner, session)? == Some(true) {
+        return Ok(());
+    }
+    if let Some(namespace) = crate::namespace::find_id(c, &owner, session)? {
+        rebuild_deferred_session(c, namespace.as_i64(), &owner, session)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn migrate_external_effect_observations(c: &Connection) -> Result<(), StoreError> {
@@ -3737,6 +3840,123 @@ pub(crate) fn migrate_external_effect_observations(c: &Connection) -> Result<(),
             MessageLayout::LegacyV55Folded,
             None,
         )?;
+    }
+    Ok(())
+}
+
+fn finalize_deferred_session_fts(c: &Connection, namespace: i64) -> Result<(), StoreError> {
+    let runs: Vec<String> = c
+        .prepare_cached(
+            "SELECT DISTINCT d.run FROM agent_recall_messages d
+         JOIN agent_runs r ON r.run=d.run
+         WHERE d.namespace_id=? AND d.block_id IS NULL AND r.terminal IS NOT NULL",
+        )?
+        .query_map([namespace], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for run in runs {
+        super::blocks::pack_run(c, namespace, &run, false)?;
+    }
+    let mut read = c.prepare_cached(
+        "SELECT id, maka_content_text(body,body_encoding)
+         FROM agent_recall_messages WHERE namespace_id=? AND block_id IS NULL AND body_bytes>0",
+    )?;
+    let mut rows = read.query([namespace])?;
+    let mut insert = c.prepare_cached("INSERT INTO agent_recall_terms(rowid,grams) VALUES(?,?)")?;
+    while let Some(row) = rows.next()? {
+        let id = row.get::<_, i64>(0)?;
+        let body = row.get::<_, String>(1)?;
+        insert.execute(params![-id, terms::grams(&fold(&body))])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn rebuild_deferred_session(
+    c: &Connection,
+    namespace: i64,
+    owner: &str,
+    session: &str,
+) -> Result<(), StoreError> {
+    let legacy_evidenced = c
+        .prepare_cached(
+            "SELECT h.fact_id FROM agent_session_history h WHERE h.namespace_id=?1
+         AND EXISTS (SELECT 1 FROM agent_recall_legacy_evidenced e WHERE e.fact_id=h.fact_id)",
+        )?
+        .query_map([namespace], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let active_evidenced = c
+        .prepare_cached(
+            "SELECT h.fact_id FROM agent_session_history h WHERE h.namespace_id=?1
+         AND EXISTS (SELECT 1 FROM agent_memory_evidence e INDEXED BY agent_memory_evidence_address
+                     WHERE e.namespace=?2
+                       AND CAST(json_extract(e.source, '$.reference.factId') AS TEXT)=h.fact_id
+                       AND json_extract(e.source, '$.kind')='conversation')",
+        )?
+        .query_map(params![namespace, owner], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut state = RebuildState::new_deferred_fts(legacy_evidenced, active_evidenced);
+    rebuild_deferred(c, &mut state, namespace, owner, session)
+}
+
+fn rebuild_deferred(
+    c: &Connection,
+    state: &mut RebuildState,
+    namespace: i64,
+    owner: &str,
+    session: &str,
+) -> Result<(), StoreError> {
+    rebuild_session(
+        c,
+        &serde_json::from_str(owner)?,
+        owner,
+        session,
+        MessageLayout::Current,
+        Some(state),
+    )?;
+    finalize_deferred_session_fts(c, namespace)
+}
+
+pub(crate) fn migrate_tool_stages(c: &Connection) -> Result<(), StoreError> {
+    // SQLite requires the NOT IN and role-or-internal predicates to use the forced partial indexes.
+    let hot: Vec<(i64, String, String)> = c
+        .prepare_cached(
+            r#"SELECT n.id,n.owner,n.session
+           FROM agent_namespaces n LEFT JOIN agent_session_archives a ON a.namespace_id=n.id
+           WHERE a.namespace_id IS NULL AND (
+               EXISTS(SELECT 1 FROM agent_session_history h INDEXED BY agent_session_history_kind
+                      WHERE h.namespace_id=n.id
+                        AND h.kind NOT IN ('cell','external_task_observed','external_effect')
+                        AND h.kind IN ('tool_result_accepted','host_tool_result_recorded',
+                                       'operation_observed','local_tool_returned'))
+               OR EXISTS(SELECT 1 FROM agent_session_history h INDEXED BY agent_session_history_tool
+                         WHERE h.namespace_id=n.id AND h.tool_use_id IS NOT NULL)
+               OR EXISTS(SELECT 1 FROM agent_recall_messages d INDEXED BY agent_recall_trace_rows
+                         WHERE d.namespace_id=n.id AND d.role IN ('"tool_result"', '"tool_call"')
+                           AND (d.role IN ('"tool_result"', '"tool_call"') OR d.internal=1))
+           )"#,
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !hot.is_empty() {
+        let mut state =
+            RebuildState::new_deferred_fts(load_legacy_evidenced(c)?, load_active_evidenced(c)?);
+        for (namespace, owner, session) in hot {
+            rebuild_deferred(c, &mut state, namespace, &owner, &session)?;
+        }
+    }
+
+    let cold: Vec<i64> = c
+        .prepare_cached(
+            r#"SELECT a.namespace_id FROM agent_session_archives a
+           WHERE a.recall_slimmed=0 AND EXISTS (
+               SELECT 1 FROM agent_recall_messages d INDEXED BY agent_recall_trace_rows
+               WHERE d.namespace_id=a.namespace_id AND d.role IN ('"tool_result"', '"tool_call"')
+                 AND (d.role IN ('"tool_result"', '"tool_call"') OR d.internal=1)
+           )"#,
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for namespace in cold {
+        crate::cold_archive::rebuild_frozen_recall(c, namespace)?;
     }
     Ok(())
 }

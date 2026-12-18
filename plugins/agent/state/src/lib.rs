@@ -646,6 +646,13 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         "room wake delivery and reply landmarks",
         include_str!("../migrations/0103_room_wakes.sql"),
     ),
+    maka_event_log::migration::Migration::sql(
+        104,
+        "project Recall tool results and cut-consistent stage intervals",
+        include_str!("../migrations/0104_recall_tool_stages.sql"),
+    )
+    .with_configure(maka_event_log::content::register_sql_functions)
+    .with_data(recall::index::migrate_tool_stages),
 ];
 
 fn v87_session_is_quiescent(

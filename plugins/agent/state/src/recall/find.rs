@@ -245,11 +245,12 @@ pub(crate) fn find_index(
         } else {
             "agent_recall_messages d"
         };
+        let stage_visible = stages::visible_at("?2");
         let mut statement = c.prepare_cached(&format!(
             r#"SELECT d.sequence,d.ordinal,COALESCE(d.body_ref_end-COALESCE(d.body_ref_start,0),d.body_bytes) FROM {source}
              CROSS JOIN agent_session_history h ON h.namespace_id=d.namespace_id AND h.sequence=d.sequence
              WHERE d.namespace_id=?1 AND d.sequence<=?2 AND (d.sequence,d.ordinal)>(?3,?4)
-               AND h.admission_sequence>?5 AND (d.body_ref_sequence IS NULL OR d.body_ref_sequence>?2){visible} AND d.role<>'"compaction"'
+               AND h.admission_sequence>?5 AND {stage_visible} AND (d.body_ref_sequence IS NULL OR d.body_ref_sequence>?2){visible} AND d.role<>'"compaction"'
              ORDER BY d.sequence,d.ordinal LIMIT ?6"#
         ))?;
         let encoded = candidate_ids
@@ -368,7 +369,7 @@ pub(crate) fn find_index(
                     body = index::resolve_body_ref(c, ns_id, seq, ref_seq, ref_start, ref_end)?;
                 }
                 for span in fields {
-                    if span.internal && !input.include_internal {
+                    if !input.include_internal && !span.is_public() {
                         continue;
                     }
                     let text = body.get(span.start..span.end).ok_or_else(|| {

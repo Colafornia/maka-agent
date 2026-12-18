@@ -244,6 +244,36 @@ fn record(
         .pop()
         .ok_or_else(|| StoreError::SessionNotFound.into())
 }
+fn effective_cut(through: u64, exclude: Option<&ExcludedTail>, session: &str, turn: &str) -> u64 {
+    exclude
+        .filter(|x| x.session_id == session && x.turn_id == turn)
+        .map_or(through, |x| through.min(x.covered_through))
+}
+
+fn public_message(mut message: Message) -> Result<Message, StoreError> {
+    if message.fields.iter().all(FieldSpan::is_public) {
+        return Ok(message);
+    }
+    let body = std::mem::take(&mut message.body);
+    for span in std::mem::take(&mut message.fields)
+        .into_iter()
+        .filter(FieldSpan::is_public)
+    {
+        let text = body.get(span.start..span.end).ok_or_else(|| {
+            invalid("Recall source field span corrupt; explicit rebuild required")
+        })?;
+        document::field(&mut message, span.field, text, false);
+    }
+    Ok(message)
+}
+
+fn row_visible_at(cut: &str) -> String {
+    let stage_visible = stages::visible_at(cut);
+    format!(
+        "d.sequence<={cut} AND {stage_visible} AND (d.body_ref_sequence IS NULL OR d.body_ref_sequence>{cut})"
+    )
+}
+
 pub(super) fn context(
     c: &Connection,
     input: ReadContext,
@@ -263,20 +293,25 @@ pub(super) fn context(
     let Some(ns_id) = crate::namespace::find_id(c, &owner, &session)? else {
         return Err(invalid("Recall anchor not visible in this exact cut").into());
     };
-    let mut statement=c.prepare_cached(&format!("SELECT {COLUMNS} FROM agent_recall_messages d {ORIGINAL} WHERE d.namespace_id=? AND d.message=? AND d.sequence<=? AND NOT(ns.session=COALESCE(?,'') AND d.turn=COALESCE(?,'') AND d.sequence>COALESCE(?,0))"))?;
+    let excluded_turn = exclude.as_ref().filter(|x| x.session_id == session);
+    let effective = "CASE WHEN d.turn=?4 THEN MIN(?3,?5) ELSE ?3 END";
+    let visible = row_visible_at(effective);
+    let mut statement = c.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM agent_recall_messages d {ORIGINAL}
+         WHERE d.namespace_id=?1 AND d.message=?2 AND d.internal=0
+           AND {visible}"
+    ))?;
     let mut rows = statement.query(params![
         ns_id,
         anchor,
         number(cut.through_sequence)?,
-        exclude.as_ref().map(|x| x.session_id.as_str()),
-        exclude.as_ref().map(|x| x.turn_id.as_str()),
-        exclude
-            .as_ref()
+        excluded_turn.map(|x| x.turn_id.as_str()),
+        excluded_turn
             .map(|x| number(x.covered_through))
-            .transpose()?
+            .transpose()?,
     ])?;
     let anchor = match rows.next()? {
-        Some(row) => read_message(c, row)?,
+        Some(row) => public_message(read_message(c, row)?)?,
         None => {
             let found = visible_unsealed_segments(
                 c,
@@ -286,7 +321,7 @@ pub(super) fn context(
                 exclude.as_ref(),
             )?
             .into_iter()
-            .find(|seg| seg.fact.to_string() == anchor)
+            .find(|seg| !seg.is_thinking && seg.fact.to_string() == anchor)
             .ok_or_else(|| invalid("Recall anchor not visible in this exact cut"))?;
             unsealed_message_from_header(c, ns_id, &found, None, None)?
                 .ok_or_else(|| invalid("Recall anchor not visible in this exact cut"))?
@@ -299,6 +334,7 @@ pub(super) fn context(
         &anchor,
         ContextWindow { before, after },
         exclude.as_ref(),
+        false,
         &stop,
     )?;
     Ok(Context {
@@ -310,6 +346,10 @@ pub(super) fn context(
         has_more_after,
     })
 }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "context selection shares cut, visibility and window with its caller"
+)]
 fn neighbors(
     c: &Connection,
     store: &RecallStore,
@@ -317,6 +357,7 @@ fn neighbors(
     anchor: &Message,
     window: ContextWindow,
     exclude: Option<&ExcludedTail>,
+    include_internal: bool,
     stop: &CancellationToken,
 ) -> Result<(Vec<Message>, bool, bool), StoreError> {
     let owner = store.key()?;
@@ -330,15 +371,27 @@ fn neighbors(
     let unsealed_in_turn: Vec<index::ExternalSegmentHeader> =
         visible_unsealed_segments(c, ns_id, &cut.session, cut.through_sequence, exclude)?
             .into_iter()
-            .filter(|seg| seg.turn_id == anchor.turn_id)
+            .filter(|seg| seg.turn_id == anchor.turn_id && (include_internal || !seg.is_thinking))
             .collect();
+    let through = number(effective_cut(
+        cut.through_sequence,
+        exclude,
+        &cut.session,
+        &anchor.turn_id,
+    ))?;
+    let visible = row_visible_at("?3");
     for (side, size) in [window.before, window.after].into_iter().enumerate() {
         let (comparison, order) = if side == 0 {
             ("<", "DESC")
         } else {
             (">", "ASC")
         };
-        let mut statement=c.prepare_cached(&format!("SELECT {COLUMNS} FROM agent_recall_messages d {ORIGINAL} WHERE d.namespace_id=? AND d.turn=? AND d.sequence<=? AND (d.sequence,d.ordinal){comparison}(?,?) AND NOT(ns.session=COALESCE(?,'') AND d.turn=COALESCE(?,'') AND d.sequence>COALESCE(?,0)) ORDER BY d.sequence {order},d.ordinal {order} LIMIT ?"))?;
+        let mut statement = c.prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM agent_recall_messages d {ORIGINAL}
+             WHERE d.namespace_id=?1 AND d.turn=?2 AND {visible}
+               AND (d.sequence,d.ordinal){comparison}(?4,?5) AND (d.internal=0 OR ?6)
+             ORDER BY d.sequence {order},d.ordinal {order} LIMIT ?7"
+        ))?;
         let cap = size
             .checked_add(1)
             .ok_or_else(|| invalid("Recall context limit overflow"))?;
@@ -347,12 +400,10 @@ fn neighbors(
         let mut rows = statement.query(params![
             ns_id,
             anchor.turn_id,
-            number(cut.through_sequence)?,
+            through,
             seq,
             ordinal,
-            exclude.map(|x| x.session_id.as_str()),
-            exclude.map(|x| x.turn_id.as_str()),
-            exclude.map(|x| number(x.covered_through)).transpose()?,
+            include_internal,
             cap
         ])?;
         while let Some(row) = rows.next()? {
@@ -395,10 +446,17 @@ fn neighbors(
             sides[1].truncate(window.after);
         }
     }
-    sides[0].reverse();
-    let mut messages = std::mem::take(&mut sides[0]);
-    messages.push(anchor.clone());
-    messages.append(&mut sides[1]);
+    let [before, after] = sides;
+    let messages = before
+        .into_iter()
+        .rev()
+        .chain([anchor.clone()])
+        .chain(after);
+    let messages = if include_internal {
+        messages.collect()
+    } else {
+        messages.map(public_message).collect::<Result<_, _>>()?
+    };
     Ok((messages, more[0], more[1]))
 }
 struct Candidate {
@@ -652,6 +710,11 @@ fn consider_candidate(
     ranked: &mut BTreeMap<(String, String), Candidate>,
     stop: &CancellationToken,
 ) -> Result<(), StoreError> {
+    let message = if query.include_internal {
+        message
+    } else {
+        public_message(message)?
+    };
     let text = fold(&message.body);
     let (matched, score) = density(&text, &query.terms, stop)?;
     if matched.is_empty() {
@@ -835,6 +898,18 @@ fn search_inner(
         .as_ref()
         .map(|x| number(x.covered_through))
         .transpose()?;
+    let (head_join, head_filter) = if is_fixed {
+        ("", String::new())
+    } else {
+        let effective = "CASE WHEN ns.session=?13 AND d.turn=?14 THEN MIN(rh.sequence,?15) ELSE rh.sequence END";
+        let stage_visible = stages::visible_at(effective);
+        (
+            "CROSS JOIN agent_recall_heads rh ON rh.owner=ns.owner AND rh.session=ns.session",
+            format!(
+                " AND {stage_visible} AND (d.body_ref_sequence IS NULL OR d.body_ref_sequence>{effective})"
+            ),
+        )
+    };
     let build_hydrate_sql = |by_block: bool| {
         let join = if by_block {
             "FROM json_each(?1) k CROSS JOIN agent_recall_messages d INDEXED BY agent_recall_messages_block ON d.block_id=k.value"
@@ -847,12 +922,13 @@ fn search_inner(
             " ORDER BY d.id"
         };
         format!(
-            r#"SELECT {COLUMNS},ns.session{settlement_col}{seg_cols}
+            r#"SELECT {COLUMNS},ns.session{settlement_col},d.superseded_from_sequence,d.superseded_until_sequence{seg_cols}
                {join}
-               {ORIGINAL}{seg_join}
+               {ORIGINAL}{seg_join} {head_join}
                CROSS JOIN session_control s ON s.id=ns.session
                CROSS JOIN session_creations route ON route.session_id=s.id AND route.ready=1 AND route.visible=1
                WHERE d.role<>'"compaction"'
+                 AND (d.internal=0 OR ?16){head_filter}
                  AND ns.owner=?2
                  AND ns.session>=?3 AND ns.session<?4 AND substr(ns.session,1,length(?5))=?6
                  AND (?7 IS NULL OR ns.session=?8)
@@ -911,6 +987,7 @@ fn search_inner(
                 excl_session,
                 excl_turn,
                 excl_through,
+                query.include_internal,
             ])?;
             while let Some(row) = rows.next()? {
                 check(&stop)?;
@@ -927,31 +1004,40 @@ fn search_inner(
                     }
                     &cuts[&session]
                 };
-                if unsigned(row.get(1)?)? > cut.through_sequence {
+                let turn: String = row.get(4)?;
+                let effective = number(effective_cut(
+                    cut.through_sequence,
+                    query.exclude.as_ref(),
+                    &session,
+                    &turn,
+                ))?;
+                if row.get::<_, i64>(1)? > effective
+                    || row
+                        .get::<_, Option<i64>>(13)?
+                        .is_some_and(|target| target <= effective)
+                    || stages::superseded_at(row.get(21)?, row.get(22)?, effective)
+                {
                     continue;
                 }
                 let needs_settlement_check: bool = row.get(20)?;
                 let mut message = read_message(c, row)?;
-                if message.fields.iter().all(|f| f.internal) {
-                    continue;
-                }
                 if needs_settlement_check
                     && !operation_receipt_settled(c, message.position.source_sequence)?
                 {
                     continue;
                 }
-                if has_time_window && let Some(task_str) = row.get::<_, Option<String>>(21)? {
-                    let start_at = unsigned(row.get::<_, i64>(26)?)?;
+                if has_time_window && let Some(task_str) = row.get::<_, Option<String>>(23)? {
+                    let start_at = unsigned(row.get::<_, i64>(28)?)?;
                     let straddles = query.since.is_some_and(|s| start_at < s)
                         || query.until.is_some_and(|u| message.timestamp > u);
                     if straddles {
                         let span = index::SealedSegmentSpan {
                             run: message.run,
                             task: crate::sql::identity(task_str)?,
-                            message_id: row.get::<_, String>(22)?,
-                            is_thinking: row.get::<_, bool>(23)?,
-                            tail_start_sequence: unsigned(row.get::<_, i64>(24)?)?,
-                            tail_end_sequence: unsigned(row.get::<_, i64>(25)?)?,
+                            message_id: row.get::<_, String>(24)?,
+                            is_thinking: row.get::<_, bool>(25)?,
+                            tail_start_sequence: unsigned(row.get::<_, i64>(26)?)?,
+                            tail_end_sequence: unsigned(row.get::<_, i64>(27)?)?,
                         };
                         let Some((sliced_body, sliced_ts)) = index::slice_sealed_external_segment(
                             c,
@@ -1007,13 +1093,18 @@ fn search_inner(
             {
                 let since = query.since.map(number).transpose()?;
                 let until = query.until.map(number).transpose()?;
-                let covered_i64 = number(excl.covered_through)?;
+                let through = cuts[&excl.session_id]
+                    .through_sequence
+                    .min(excl.covered_through);
+                let covered_i64 = number(through)?;
+                let stage_visible = stages::visible_at("?3");
                 let mut stmt = c.prepare_cached(&format!(
                     "SELECT {COLUMNS}
                      FROM agent_recall_messages d {ORIGINAL}
                      WHERE d.namespace_id=?1 AND d.turn=?2
-                       AND d.sequence<=?3 AND d.body_ref_sequence>?3
-                       AND (?4 IS NULL OR d.at>=?5) AND (?6 IS NULL OR d.at<=?7){transcript_filter}"
+                       AND d.sequence<=?3 AND d.body_ref_sequence>?3 AND {stage_visible}
+                       AND (?4 IS NULL OR d.at>=?5) AND (?6 IS NULL OR d.at<=?7)
+                       AND (d.internal=0 OR ?8){transcript_filter}"
                 ))?;
                 let mut rows = stmt.query(params![
                     excl_ns_id,
@@ -1022,29 +1113,23 @@ fn search_inner(
                     since,
                     since,
                     until,
-                    until
+                    until,
+                    query.include_internal
                 ])?;
                 while let Some(row) = rows.next()? {
                     check(&stop)?;
                     let message = read_message(c, row)?;
-                    if !message.fields.iter().all(|f| f.internal) {
-                        consider_candidate(
-                            excl.session_id.clone(),
-                            message,
-                            &query,
-                            &mut ranked,
-                            &stop,
-                        )?;
-                    }
+                    consider_candidate(
+                        excl.session_id.clone(),
+                        message,
+                        &query,
+                        &mut ranked,
+                        &stop,
+                    )?;
                 }
-                for seg in index::unsealed_external_segment_headers(
-                    c,
-                    excl_ns_id,
-                    excl.covered_through,
-                    0,
-                )? {
+                for seg in index::unsealed_external_segment_headers(c, excl_ns_id, through, 0)? {
                     check(&stop)?;
-                    if seg.turn_id != excl.turn_id || seg.is_thinking {
+                    if seg.turn_id != excl.turn_id || (seg.is_thinking && !query.include_internal) {
                         continue;
                     }
                     if let Some(message) =
@@ -1068,13 +1153,15 @@ fn search_inner(
     if !advanced_sessions.is_empty() {
         let since = query.since.map(number).transpose()?;
         let until = query.until.map(number).transpose()?;
+        let effective = "CASE WHEN ns.session=?7 AND d.turn=?8 THEN MIN(?2,?9) ELSE ?2 END";
+        let stage_visible = stages::visible_at(effective);
         let mut sup_stmt = c.prepare_cached(&format!(
             "SELECT {COLUMNS}
              FROM agent_recall_messages d {ORIGINAL}
              WHERE d.namespace_id=?1
-               AND d.sequence<=?2 AND d.body_ref_sequence>?2
+               AND d.sequence<={effective} AND d.body_ref_sequence>{effective} AND {stage_visible}
                AND (?3 IS NULL OR d.at>=?4) AND (?5 IS NULL OR d.at<=?6)
-               AND NOT(ns.session=COALESCE(?7,'') AND d.turn=COALESCE(?8,'') AND d.sequence>COALESCE(?9,0)){transcript_filter}"
+               AND (d.internal=0 OR ?10){transcript_filter}"
         ))?;
         for (session, through) in &advanced_sessions {
             check(&stop)?;
@@ -1096,13 +1183,12 @@ fn search_inner(
                     .as_ref()
                     .map(|x| number(x.covered_through))
                     .transpose()?,
+                query.include_internal,
             ])?;
             while let Some(row) = rows.next()? {
                 check(&stop)?;
                 let message = read_message(c, row)?;
-                if !message.fields.iter().all(|f| f.internal) {
-                    consider_candidate(session.clone(), message, &query, &mut ranked, &stop)?;
-                }
+                consider_candidate(session.clone(), message, &query, &mut ranked, &stop)?;
             }
         }
     }
@@ -1162,7 +1248,7 @@ fn search_inner(
             };
             for seg in index::unsealed_external_segment_headers(c, ns_id, through, 0)? {
                 check(&stop)?;
-                if seg.is_thinking
+                if (seg.is_thinking && !query.include_internal)
                     || is_excluded(query.exclude.as_ref(), &session, &seg.turn_id, seg.sequence)
                 {
                     continue;
@@ -1244,6 +1330,7 @@ fn search_inner(
             &candidate.message,
             ContextWindow { before, after },
             query.exclude.as_ref(),
+            query.include_internal,
             &stop,
         )?;
         hits.push(Hit {

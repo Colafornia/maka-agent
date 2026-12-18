@@ -1271,41 +1271,7 @@ fn capture_freeze_snapshot(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn commit_freeze_in_tx(
-    c: &Connection,
-    ns_id: i64,
-    owner_json: &str,
-    session: &str,
-    runs: &[String],
-    expected_tail_sequence: i64,
-    expected_fact_count: i64,
-    expected_watermark: &FreezeWatermark,
-    last_activity_ms: i64,
-    tail_prefix_digest: &[u8; 32],
-    encoded: &EncodedArchive,
-    now_ms: u64,
-) -> Result<FreezeOutcome, StoreError> {
-    if is_archived_sync(c, owner_json, session)? {
-        return Ok(FreezeOutcome::AlreadyArchived);
-    }
-    if !session_is_eligible_for_freeze(c, ns_id, owner_json, session)? {
-        return Ok(FreezeOutcome::SkippedBusy);
-    }
-
-    // Optimistic concurrency guard: abort cleanly if any fact or archived auxiliary table
-    // changed while compressing off-lock so we never delete rows missing from the snapshot.
-    let cur_watermark = capture_freeze_watermark(c, ns_id, owner_json, session, runs)?;
-    if cur_watermark != *expected_watermark
-        || cur_watermark.history_count != expected_fact_count
-        || cur_watermark.history_tail != Some(expected_tail_sequence)
-    {
-        return Ok(FreezeOutcome::SkippedBusy);
-    }
-
-    // Preserve fact_id and transcript_only visibility on Recall rows before dropping hot
-    // agent_session_history so cross-session RecallStore::search reads archived sessions
-    // without thawing and matches live transcript_only semantics.
+fn denormalize_frozen_recall(c: &Connection, ns_id: i64) -> Result<(), StoreError> {
     let freeze_recall_sql = format!(
         "UPDATE agent_recall_messages
          SET fact_id = COALESCE(fact_id, (
@@ -1354,13 +1320,54 @@ fn commit_freeze_in_tx(
             "UPDATE agent_recall_messages SET transcript_visible = 0 WHERE id = ?1",
         )?;
         for (row_id, seq) in settlement_candidates {
-            if let Ok(seq_u64) = u64::try_from(seq)
-                && !crate::recall::query::operation_receipt_settled(c, seq_u64)?
-            {
+            if !crate::recall::query::operation_receipt_settled(c, crate::recall::unsigned(seq)?)? {
                 hide.execute([row_id])?;
             }
         }
     }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_freeze_in_tx(
+    c: &Connection,
+    ns_id: i64,
+    owner_json: &str,
+    session: &str,
+    runs: &[String],
+    expected_tail_sequence: i64,
+    expected_fact_count: i64,
+    expected_watermark: &FreezeWatermark,
+    last_activity_ms: i64,
+    tail_prefix_digest: &[u8; 32],
+    encoded: &EncodedArchive,
+    now_ms: u64,
+) -> Result<FreezeOutcome, StoreError> {
+    if is_archived_sync(c, owner_json, session)? {
+        return Ok(FreezeOutcome::AlreadyArchived);
+    }
+    if !session_is_eligible_for_freeze(c, ns_id, owner_json, session)? {
+        return Ok(FreezeOutcome::SkippedBusy);
+    }
+
+    // Optimistic concurrency guard: abort cleanly if any fact or archived auxiliary table
+    // changed while compressing off-lock so we never delete rows missing from the snapshot.
+    let cur_watermark = capture_freeze_watermark(c, ns_id, owner_json, session, runs)?;
+    if cur_watermark != *expected_watermark
+        || cur_watermark.history_count != expected_fact_count
+        || cur_watermark.history_tail != Some(expected_tail_sequence)
+    {
+        return Ok(FreezeOutcome::SkippedBusy);
+    }
+
+    crate::recall::index::catch_up_session(
+        c,
+        &serde_json::from_str(owner_json)?,
+        owner_json,
+        session,
+    )?;
+    denormalize_frozen_recall(c, ns_id)?;
 
     // Enqueue all content IDs referenced by these runs for deferred GC (shared blobs survive
     // because content_references still tracks other live runs, artifacts, and snapshots).
@@ -1592,26 +1599,12 @@ pub fn freeze_session_sync(
     )
 }
 
-fn restore_decoded_in_tx(
+fn restore_recall_inputs(
     c: &Connection,
     ns_id: i64,
-    archive: &DecodedArchive,
+    m: &SessionArchiveMeta,
+    map_cid: impl Fn(u32) -> Result<i64, StoreError>,
 ) -> Result<(), StoreError> {
-    let mut local_to_cid = Vec::with_capacity(archive.blobs.len());
-    for blob in &archive.blobs {
-        let cid = content::put(c, &blob.sha256, &blob.bytes)?;
-        local_to_cid.push(cid);
-    }
-    let map_cid = |local: u32| -> Result<i64, StoreError> {
-        local_to_cid
-            .get(local as usize)
-            .copied()
-            .ok_or_else(|| invalid("cold archive blob index out of range"))
-    };
-
-    let m = &archive.meta;
-
-    // 1. Canonical facts (preserving original AUTOINCREMENT sequence values verbatim).
     {
         let mut stmt = c.prepare_cached(
             "INSERT INTO agent_facts(sequence, id, run, revision, schema_version, at, body_content_id)
@@ -1630,17 +1623,6 @@ fn restore_decoded_in_tx(
         }
     }
 
-    // 2. Request specs (referenced by agent_attempt_ids).
-    {
-        let mut stmt = c.prepare_cached(
-            "INSERT INTO agent_request_specs(step, run, content_id) VALUES(?1,?2,?3)",
-        )?;
-        for r in &m.request_specs {
-            stmt.execute(params![r.step, r.run, map_cid(r.blob)?])?;
-        }
-    }
-
-    // 3. Session history (AFTER INSERT trigger auto-repopulates agent_history_tool_metadata).
     {
         let mut stmt = c.prepare_cached(
             "INSERT INTO agent_session_history(
@@ -1671,7 +1653,6 @@ fn restore_decoded_in_tx(
         }
     }
 
-    // 4. History content refs & content pins.
     {
         let mut stmt = c.prepare_cached(
             "INSERT OR IGNORE INTO agent_history_content_refs(run, content_id, first_sequence)
@@ -1690,7 +1671,173 @@ fn restore_decoded_in_tx(
         }
     }
 
-    // 5. Remaining per-run tables.
+    {
+        let mut stmt = c.prepare_cached(
+            "INSERT INTO agent_external_steering(run, steering, task, descriptor_content_id, prepared_fact, admitted_fact)
+             VALUES(?1,?2,?3,?4,?5,?6)",
+        )?;
+        for x in &m.external_steering {
+            stmt.execute(params![
+                x.run,
+                x.steering,
+                x.task,
+                map_cid(x.descriptor_blob)?,
+                x.prepared_fact,
+                x.admitted_fact,
+            ])?;
+        }
+    }
+    {
+        let mut stmt = c.prepare_cached(
+            "INSERT INTO agent_history_snapshot_adoptions(run, snapshot, fact) VALUES(?1,?2,?3)",
+        )?;
+        for x in &m.snapshot_adoptions {
+            let snap_exists: bool = c
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM agent_history_snapshots WHERE snapshot=?1)",
+                )?
+                .query_row([&x.snapshot], |r| r.get(0))?;
+            if snap_exists {
+                stmt.execute(params![x.run, x.snapshot, x.fact])?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn rebuild_frozen_recall(c: &Connection, ns_id: i64) -> Result<(), StoreError> {
+    let (owner, session, archive) = {
+        let mut stmt = c.prepare_cached(
+            "SELECT owner, session, payload FROM agent_session_archives WHERE namespace_id=?",
+        )?;
+        let mut rows = stmt.query([ns_id])?;
+        let row = rows.next()?.ok_or(StoreError::EventConflict)?;
+        let payload = row.get_ref(2)?.as_blob().map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Blob,
+                Box::new(error),
+            )
+        })?;
+        (
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            decode_archive(payload)?,
+        )
+    };
+    let m = &archive.meta;
+    let mut content_ids = vec![None; archive.blobs.len()];
+    let mut inserted = Vec::new();
+    let mut find_content = c.prepare_cached("SELECT id FROM contents WHERE content_sha256=?")?;
+    for local in m
+        .facts
+        .iter()
+        .map(|row| row.body_blob)
+        .chain(m.history_content_refs.iter().map(|row| row.blob))
+        .chain(m.content_pins.iter().map(|row| row.blob))
+        .chain(m.external_steering.iter().map(|row| row.descriptor_blob))
+    {
+        let slot = content_ids
+            .get_mut(local as usize)
+            .ok_or_else(|| invalid("cold archive blob index out of range"))?;
+        if slot.is_none() {
+            let blob = &archive.blobs[local as usize];
+            *slot = Some(
+                match find_content
+                    .query_row([&blob.sha256], |row| row.get(0))
+                    .optional()?
+                {
+                    Some(id) => id,
+                    None => {
+                        let id = content::put(c, &blob.sha256, &blob.bytes)?;
+                        inserted.push(id);
+                        id
+                    }
+                },
+            );
+        }
+    }
+
+    // Adoption triggers increment the revision for both halves of this temporary restore.
+    let catalog_revision = if m.snapshot_adoptions.is_empty() {
+        None
+    } else {
+        Some(c.query_row(
+            "SELECT revision FROM agent_catalog_revision WHERE singleton=1",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?)
+    };
+    restore_recall_inputs(c, ns_id, m, |local| {
+        content_ids[local as usize].ok_or_else(|| invalid("missing cold archive Recall content"))
+    })?;
+    crate::recall::index::rebuild_deferred_session(c, ns_id, &owner, &session)?;
+    denormalize_frozen_recall(c, ns_id)?;
+
+    c.prepare_cached("DELETE FROM agent_session_history WHERE namespace_id=?")?
+        .execute([ns_id])?;
+    for run in &m.runs {
+        for sql in [
+            "DELETE FROM agent_history_content_refs WHERE run=?",
+            "DELETE FROM agent_content_pins WHERE run=?",
+            "DELETE FROM agent_external_steering WHERE run=?",
+            "DELETE FROM agent_history_snapshot_adoptions WHERE run=?",
+            "DELETE FROM agent_facts WHERE run=?",
+        ] {
+            c.prepare_cached(sql)?.execute([run])?;
+        }
+    }
+    if let Some(revision) = catalog_revision {
+        c.prepare_cached(
+            "UPDATE agent_catalog_revision SET revision=?1 WHERE singleton=1 AND revision<>?1",
+        )?
+        .execute([revision])?;
+    }
+    let mut queue =
+        c.prepare_cached("INSERT INTO pending_content_releases(content_id) VALUES(?)")?;
+    let mut release =
+        c.prepare_cached("DELETE FROM pending_content_releases WHERE content_id=?")?;
+    for cid in inserted {
+        queue.execute([cid])?;
+        release.execute([cid])?;
+    }
+    Ok(())
+}
+
+fn restore_decoded_in_tx(
+    c: &Connection,
+    ns_id: i64,
+    archive: &DecodedArchive,
+) -> Result<bool, StoreError> {
+    let (owner, session, recall_slimmed): (String, String, bool) = c
+        .prepare_cached("SELECT owner, session, recall_slimmed FROM agent_session_archives WHERE namespace_id=?")?
+        .query_row([ns_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let mut local_to_cid = Vec::with_capacity(archive.blobs.len());
+    for blob in &archive.blobs {
+        let cid = content::put(c, &blob.sha256, &blob.bytes)?;
+        local_to_cid.push(cid);
+    }
+    let map_cid = |local: u32| -> Result<i64, StoreError> {
+        local_to_cid
+            .get(local as usize)
+            .copied()
+            .ok_or_else(|| invalid("cold archive blob index out of range"))
+    };
+
+    let m = &archive.meta;
+
+    restore_recall_inputs(c, ns_id, m, map_cid)?;
+
+    {
+        let mut stmt = c.prepare_cached(
+            "INSERT INTO agent_request_specs(step, run, content_id) VALUES(?1,?2,?3)",
+        )?;
+        for r in &m.request_specs {
+            stmt.execute(params![r.step, r.run, map_cid(r.blob)?])?;
+        }
+    }
+
     {
         let mut stmt = c.prepare_cached(
             "INSERT INTO agent_model_items(run, attempt, item_index, fact_id) VALUES(?1,?2,?3,?4)",
@@ -1849,22 +1996,6 @@ fn restore_decoded_in_tx(
     }
     {
         let mut stmt = c.prepare_cached(
-            "INSERT INTO agent_external_steering(run, steering, task, descriptor_content_id, prepared_fact, admitted_fact)
-             VALUES(?1,?2,?3,?4,?5,?6)",
-        )?;
-        for x in &m.external_steering {
-            stmt.execute(params![
-                x.run,
-                x.steering,
-                x.task,
-                map_cid(x.descriptor_blob)?,
-                x.prepared_fact,
-                x.admitted_fact,
-            ])?;
-        }
-    }
-    {
-        let mut stmt = c.prepare_cached(
             "INSERT INTO agent_continuation_successors(source_run, run, admission)
              VALUES(?1,?2,?3)",
         )?;
@@ -1927,22 +2058,6 @@ fn restore_decoded_in_tx(
             }
         }
     }
-    {
-        let mut stmt = c.prepare_cached(
-            "INSERT INTO agent_history_snapshot_adoptions(run, snapshot, fact) VALUES(?1,?2,?3)",
-        )?;
-        for x in &m.snapshot_adoptions {
-            let snap_exists: bool = c
-                .prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM agent_history_snapshots WHERE snapshot=?1)",
-                )?
-                .query_row([&x.snapshot], |r| r.get(0))?;
-            if snap_exists {
-                stmt.execute(params![x.run, x.snapshot, x.fact])?;
-            }
-        }
-    }
-
     // Clear pending_content_releases only after all referencing rows are restored:
     // SQLite trigger pending_content_released deletes unreferenced contents rows on DELETE.
     {
@@ -1955,16 +2070,11 @@ fn restore_decoded_in_tx(
 
     c.prepare_cached("DELETE FROM agent_session_archives WHERE namespace_id=?1")?
         .execute([ns_id])?;
-    if let Some((owner_json, session)) = c
-        .prepare_cached("SELECT owner, session FROM agent_namespaces WHERE id=?1")?
-        .query_row([ns_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })
-        .optional()?
-    {
-        crate::session_catalog::refresh_activity_at(c, &owner_json, &session)?;
+    if recall_slimmed {
+        crate::recall::index::rebuild_deferred_session(c, ns_id, &owner, &session)?;
     }
-    Ok(())
+    crate::session_catalog::refresh_activity_at(c, &owner, &session)?;
+    Ok(recall_slimmed)
 }
 
 /// Synchronously thaws a cold-archived session inside an active write transaction.
@@ -1973,6 +2083,14 @@ pub(crate) fn ensure_thawed_in_tx(
     owner_json: &str,
     session: &str,
 ) -> Result<bool, StoreError> {
+    Ok(thaw_in_tx(c, owner_json, session)?.is_some())
+}
+
+pub(crate) fn thaw_in_tx(
+    c: &Connection,
+    owner_json: &str,
+    session: &str,
+) -> Result<Option<bool>, StoreError> {
     let row: Option<(i64, Vec<u8>)> = c
         .prepare_cached(
             "SELECT namespace_id, payload FROM agent_session_archives WHERE owner=?1 AND session=?2",
@@ -1980,11 +2098,10 @@ pub(crate) fn ensure_thawed_in_tx(
         .query_row(params![owner_json, session], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     let Some((ns_id, payload)) = row else {
-        return Ok(false);
+        return Ok(None);
     };
     let decoded = decode_archive(&payload)?;
-    restore_decoded_in_tx(c, ns_id, &decoded)?;
-    Ok(true)
+    restore_decoded_in_tx(c, ns_id, &decoded).map(Some)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2021,7 +2138,7 @@ impl Query for ReadArchivePayload {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ThawCommit {
-    Thawed,
+    Thawed { rebuilt_recall: bool },
     NotArchived,
     VersionChanged,
 }
@@ -2064,9 +2181,9 @@ impl Statement for CommitThaw {
                 changed: false,
             });
         }
-        restore_decoded_in_tx(c, self.ns_id, &self.decoded)?;
+        let rebuilt_recall = restore_decoded_in_tx(c, self.ns_id, &self.decoded)?;
         Ok(Prepared {
-            value: ThawCommit::Thawed,
+            value: ThawCommit::Thawed { rebuilt_recall },
             notification: Default::default(),
             changed: true,
         })
@@ -2289,14 +2406,25 @@ pub async fn ensure_thawed(
     session: &str,
 ) -> Result<bool, StoreError> {
     let owner_json = serde_json::to_string(owner)?;
-    ensure_thawed_owner_json(data, &owner_json, session).await
+    Ok(ensure_thawed_owner_json(data, &owner_json, session)
+        .await?
+        .is_some())
+}
+
+pub(crate) async fn thaw_rebuilding_pruned_recall(
+    data: &DataWriter,
+    owner: &RunOwner,
+    session: &str,
+) -> Result<bool, StoreError> {
+    let owner_json = serde_json::to_string(owner)?;
+    Ok(ensure_thawed_owner_json(data, &owner_json, session).await? == Some(true))
 }
 
 async fn ensure_thawed_owner_json(
     data: &DataWriter,
     owner_json: &str,
     session: &str,
-) -> Result<bool, StoreError> {
+) -> Result<Option<bool>, StoreError> {
     let owner_json = owner_json.to_owned();
     for _ in 0..4 {
         let Some((ns_id, expected, payload)) = data
@@ -2306,7 +2434,7 @@ async fn ensure_thawed_owner_json(
             })
             .await?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let decoded = tokio::task::spawn_blocking(move || decode_archive(&payload))
             .await
@@ -2321,8 +2449,8 @@ async fn ensure_thawed_owner_json(
             })
             .await?
         {
-            ThawCommit::Thawed => return Ok(true),
-            ThawCommit::NotArchived => return Ok(false),
+            ThawCommit::Thawed { rebuilt_recall } => return Ok(Some(rebuilt_recall)),
+            ThawCommit::NotArchived => return Ok(None),
             ThawCommit::VersionChanged => continue,
         }
     }
@@ -2435,6 +2563,14 @@ pub async fn freeze_session(
     session: String,
     now_ms: u64,
 ) -> Result<FreezeOutcome, StoreError> {
+    crate::recall::catch_up_session_batches(
+        data,
+        &serde_json::from_str(&owner_json)?,
+        &session,
+        None,
+        None,
+    )
+    .await?;
     let Some(snap) = data
         .query(ReadFreezeSnapshot {
             owner_json: owner_json.clone(),

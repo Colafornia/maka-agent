@@ -290,6 +290,15 @@ pub(crate) fn pack_terminated_run(
     namespace_id: i64,
     run: &str,
 ) -> Result<usize, StoreError> {
+    pack_run(c, namespace_id, run, true)
+}
+
+pub(super) fn pack_run(
+    c: &Connection,
+    namespace_id: i64,
+    run: &str,
+    replace_loose_fts: bool,
+) -> Result<usize, StoreError> {
     let flush_pack = |c: &Connection,
                       row_ids: &mut Vec<i64>,
                       slots: &mut Vec<BlockSlot>,
@@ -298,7 +307,7 @@ pub(crate) fn pack_terminated_run(
         if row_ids.is_empty() {
             return Ok(0);
         }
-        {
+        if replace_loose_fts {
             let mut del_fts =
                 c.prepare_cached("DELETE FROM agent_recall_terms WHERE rowid = ?1")?;
             for &row_id in row_ids.iter() {

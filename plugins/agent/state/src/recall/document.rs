@@ -187,6 +187,16 @@ pub(crate) fn field(message: &mut Message, field: Field, text: &str, internal: b
         internal,
     });
 }
+pub(super) fn operation_search_text(reply: &maka_plugin_core::operation::OperationReply) -> String {
+    use maka_agent_facts::operation::{OperationDisplay, display_outcome};
+    use maka_plugin_core::operation::OperationResult;
+    match display_outcome(reply) {
+        OperationDisplay::Result(OperationResult::Success { value }) => json_text(value),
+        OperationDisplay::Result(OperationResult::Failure { diagnostic }) => diagnostic.clone(),
+        OperationDisplay::Diagnostic(diagnostic) => diagnostic.to_owned(),
+    }
+}
+
 pub(crate) fn projection(value: DurableToolProjection) -> String {
     match value {
         DurableToolProjection::Text { text } => text,
